@@ -1,0 +1,2 @@
+ALTER TABLE "work_meetings" DROP CONSTRAINT "work_meetings_repeat_chk";--> statement-breakpoint
+ALTER TABLE "work_meetings" ADD CONSTRAINT "work_meetings_repeat_chk" CHECK ("work_meetings"."repeat" in ('none', 'daily', 'weekly'));

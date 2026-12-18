@@ -1,0 +1,1 @@
+ALTER TABLE "workflow_nodes" ADD COLUMN "join_parent_ids" jsonb DEFAULT '[]'::jsonb NOT NULL;

@@ -1,0 +1,7 @@
+# Never upload secrets or the saved local database.
+**/.env
+**/.env.local
+server/local-data
+node_modules
+**/.next
+coverage

@@ -1,0 +1,1 @@
+ALTER TABLE "work_meetings" ADD COLUMN "reminder_offsets" integer[] DEFAULT '{1440,60}'::integer[] NOT NULL;
