@@ -111,7 +111,7 @@ export function AuthPage() {
     <main className="relative h-dvh w-full overflow-hidden bg-[#030820] text-white">
       {leaving && <BrandLoader overlay message="Signing you in" />}
 
-      <div className="relative flex h-full w-full flex-col overflow-y-auto overflow-x-hidden bg-[linear-gradient(135deg,#101a3d_0%,#0b1230_50%,#070b1c_100%)]">
+      <div className="relative flex h-full w-full flex-col overflow-x-hidden overflow-y-auto lg:flex-row lg:overflow-hidden bg-[linear-gradient(135deg,#101a3d_0%,#0b1230_50%,#070b1c_100%)]">
         {/* Aurora glows behind the form */}
         <div
           className="pointer-events-none absolute top-[-20%] right-[-10%] size-[640px] rounded-full bg-[#2147f5]/15 blur-[120px]"
