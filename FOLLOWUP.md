@@ -1,124 +1,98 @@
-# Hydrone Workflow — follow-up for the next Claude Code session
+# Hydrone Workflow: changes to port to the Tracker
 
-Read this first. It says where this project came from, what it depends on, and
-what is left to do.
+Hydrone Workflow (this repo) and the Tracker share one live database and the same accounts. Every change below was made here first. Make the same changes in the Tracker (`C:\PROGRAMS\Hydrone_tracker`) so both apps behave the same.
 
-## What this is
+Files to copy or mirror (same paths in the Tracker):
 
-A small, separate web app that shows **only the Workflow flowchart** of the
-Hydrone Project Tracker. People sign in as **Admin** or **Employee**, see the
-projects they are on, pick one, and the flowchart opens. What they can do
-depends on who they are:
+| This repo | What changed |
+|---|---|
+| `server/src/db/schema.js` | new `mergeGroup` column on `workflowNodes` |
+| `server/drizzle/0009_workflow_merge_group.sql` + `meta/_journal.json` entry idx 9 | migration for that column |
+| `server/src/services/workflow.js` | merge/unmerge, `above`, free-text team, days-based delay |
+| `server/src/routes/workflow.js` | new routes, GET returns delay totals |
+| `server/src/tests/workflow.test.js` | updated and new tests |
+| `client/components/workflow.jsx` | whole flowchart rewrite |
+| `client/lib/labels.js` | `teamName` fallback, new `teamKey()` |
+| `client/components/ui/date-picker.jsx` | calendar start month |
+| `client/app/globals.css` | removed flowchart animations (login/blob keyframes are Workflow-only) |
 
-| Who                                                   | Can do                                                                                                                  |
-| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Project admin (`projectRole = lead`)                  | Everything: add steps (same / different deadline), join routes, edit, change timing (delay or ahead), delete            |
-| Team lead (employee whose designation is "Team lead") | Edit the wording, tick tasks and set status on **their own team's** steps. Cannot move dates, change the team or delete |
-| Everyone else on the project                          | View only                                                                                                               |
-| Global admin who is not on the project                | View only                                                                                                               |
+## 1. Database (do this once, the column may already exist)
 
-## Where it came from
+The live database is shared. The column was already added by running:
 
-Copied (not linked) on 2026-12-19 from **`C:\PROGRAMS\Hydrone_tracker`**, branch
-`ayush-dev`, commit `0eb17e1` ("Add project workflow flowchart, login redesign,
-and boss setup tools"). That repo is the **Hydrone Project Tracker**; it stays
-the source of truth for everything except this flowchart UI.
-
-## It shares the tracker's database and logins — important
-
-- **Same Supabase database** (`DATABASE_URL` in `server/.env`). Same `users`,
-  `projects`, `project_members` and `workflow_nodes` tables. Passwords and roles
-  are exactly the tracker's: people are created, given a team / designation and
-  added to projects **in the tracker**, never here. There is no sign-up.
-- **This app does not own the schema and must not run migrations.** The tracker
-  does (`npm run db:migrate -w server` there, migrations 0005–0008 are the
-  workflow tables). `server/drizzle/` and `server/src/db/schema.js` are a
-  **read-only mirror** used for typing and for the in-memory test database.
-  If the tracker's schema changes, re-copy those two from the tracker.
-  `drizzle.config.js` and `db/migrate.js` were deliberately not copied.
-- `JWT_SECRET` in `.env` was copied from the tracker, so a session cookie from one
-  app is accepted by the other when both run on the same host. Use a different
-  secret if you want them isolated; sign-in still works either way because it
-  checks the password hash.
-- A change made here shows up in the tracker immediately and vice versa.
-
-## What was copied, and from where
-
-Paths are relative to the tracker repo.
-
-| Here                                                                                                                             | From                             | Notes                                                                                                  |
-| -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `server/src/services/workflow.js`                                                                                                | same                             | **The core.** All rules: routes, joins, locks, delays, late finish, team-lead limits, project end date |
-| `server/src/routes/workflow.js`                                                                                                  | same                             | GET / POST / PATCH / delay / DELETE under `/api/projects/:projectId/workflow`                          |
-| `server/src/routes/auth.js`                                                                                                      | **rewritten** from the tracker's | login, logout, me, change password only. No register, no invites                                       |
-| `server/src/routes/projects.js`                                                                                                  | **rewritten**                    | read-only: list my projects, get one (`project` + `myRole`)                                            |
-| `server/src/middleware/*`, `services/{http,users,dates,clock,teams,notify,mailer,whatsapp,projectStore}.js`, `config.js`, `db/*` | same                             | Unchanged apart from default ports (API 4100, client 5174)                                             |
-| `server/src/tests/workflow.test.js`                                                                                              | same                             | `signAll()` line removed                                                                               |
-| `server/src/tests/helpers.js`                                                                                                    | **rewritten**                    | Seeds users and an active project straight into the test DB                                            |
-| `client/components/workflow.jsx`                                                                                                 | same                             | **The flowchart UI** (nodes, edges, plus buttons, join, popup, forms, delay panel)                     |
-| `client/components/ui/*`, `shared.jsx`, `info-tip.jsx`, `link.jsx`, `brand/*`, `themed-toaster.jsx`                              | same                             | Shared building blocks                                                                                 |
-| `client/components/auth/auth-page.jsx`                                                                                           | same, text changed               | Admin / Employee sign-in; demo shortcut removed                                                        |
-| `client/lib/{api,auth,portal,labels,utils,validate}.js`, `app/globals.css`, `app/layout.js`, `[portal]/*` routing                | same                             | `/boss` and `/employee` sections keep separate cookies, as in the tracker                              |
-| `client/app/[portal]/(app)/{layout,page}.jsx`, `projects/[projectId]/page.jsx`                                                   | **new**                          | Top bar, project list, one page that renders `<Workflow />`                                            |
-
-Not copied on purpose: meetings, tasks, feed, signing, reports, WhatsApp relay,
-Zoom, LLM "buddy", employee management, cron jobs, the dashboard sidebar.
-
-## Flow of the app
-
-1. `/` — Admin / Employee switch + email and password (`/api/auth/login`).
-2. `/boss` or `/employee` — list of the projects you are on (a global admin sees all).
-3. `/…/projects/<id>` — the flowchart. `canEdit` = `myRole === 'lead'` and the
-   project is not `completed`. The server enforces the same rules again.
-
-## Running it locally
-
-```
-npm install                 # once, in this folder
-npm run dev:server          # API   http://localhost:4100
-npm run dev:client          # web   http://localhost:5174  (proxies /api to 4100)
-npm test                    # 8 workflow tests, in-memory database
-npm run lint
+```sql
+ALTER TABLE "workflow_nodes" ADD COLUMN IF NOT EXISTS "merge_group" text;
 ```
 
-`server/.env` already exists (gitignored). It was built from the tracker's
-`server/.env` (database URL, JWT secret, mail settings) with ports changed, so
-it talks to the **real** Supabase data. Be careful: edits are live.
-`server/.env.example` documents each key.
+In the Tracker: add `mergeGroup: text('merge_group')` to `workflowNodes` in `schema.js`, add `0009_workflow_merge_group.sql` and its journal entry. Because of `IF NOT EXISTS` it is safe to run again. Hydrone Workflow itself must not run migrations; the Tracker owns them.
 
-Verified when this folder was created: `npm test` 8/8, `eslint` and `prettier`
-clean, `next build` succeeds, the API boots against the real database and
-`/api/health` answers `connected`. The UI has **not** been clicked through in a
-browser here yet.
+## 2. Server (`services/workflow.js`, `routes/workflow.js`)
 
-## Things to know
+**Team is free text.**
+- `createSchema.team` is `z.string().trim().min(1, 'Enter a team').max(40)`. Any name is accepted, not only the preset teams.
+- Client side, `teamKey(name)` maps a typed name back to a preset key if it matches one, and `teamName(key)` falls back to the typed text.
 
-- **Reminders.** `workflow.remindDueSteps` exists in the service but is **not
-  scheduled here**. The tracker's daily job already runs it on the shared
-  database, and running it twice would be wasteful. Don't add a job unless the
-  tracker's is switched off.
-- **Notifications** on late finishes / date moves still go out from this app
-  through `notify` (email, WhatsApp if the person opted in), so keep the mail
-  settings in `.env` if you want them.
-- Next.js here has breaking changes: read `client/AGENTS.md` and
-  `node_modules/next/dist/docs/` before changing Next code. `shadcn` is pinned to
-  `4.23.1` because 4.24 stopped exporting `tailwind.css`.
-- Gotcha from the tracker: never run `db` queries inside an open
-  `db.transaction` on PGlite (single connection, it deadlocks). Read first.
-- ESLint here does not flag undefined identifiers: a missing icon import caused
-  a runtime "Illegal constructor" once. Check imports by hand.
-- Prettier reformats code, so scripted string replacements must match its output.
+**Add a step above (same deadline).**
+- `createSchema` gets `above: z.boolean().optional()`. With `above`, the new step is inserted directly above `from` and sibling `position`s shift down.
+- `joinWith` accepts a string or an array. Duplicates give a 400.
+- Mode `new` (the + on the right) automatically uses every merge-group mate of `from` as parents.
 
-## Left to do
+**Merge groups.**
+- `workflow_nodes.merge_group` (text, nullable). Steps with the same key AND the same deadline are drawn as one merged line.
+- The value `'split'` means "explicitly unmerged", so old multi-parent steps are not re-derived as merged.
+- Old data (a step with 2+ parents of one deadline and no merge keys) is treated as a merged group on the client with key `legacy-<childId>`. Nothing was written to the live DB for this.
+- `POST /workflow/merge {ids}`: all must share a deadline. Reuses an existing non-split key or makes a new uuid. Every follower of any member gets all members as parents. Then `renumber`.
+- `POST /workflow/unmerge {id, ids?}`: sets `mergeGroup = 'split'` for the group (or for the given legacy ids).
+- `tidyGroups` clears groups with fewer than 2 members or mixed deadlines. It runs from `removeNode` and from `updateNode` when a deadline changes.
+- Also added, lead only: `POST /workflow/nodes/:nodeId/unjoin` (drop one parent of a step, used by the "detach" buttons for old joins across deadlines) and `POST /workflow/nodes/:nodeId/attach` (add a parent; refuses loops, duplicates and a parent whose deadline is not before the step's).
+- Careful: the client builds URLs like `${base}/merge`, where `base` already ends in `/workflow`. A doubled `/workflow/workflow` caused "not found" earlier.
 
-1. Click through it in a browser: sign in as a boss, as a team lead and as a plain
-   employee, and confirm the edit rights in the table above.
-2. Decide the extras the user wants beyond "pretty basic": e.g. a project switcher
-   inside the flowchart page, a link back to the tracker.
-3. **New GitHub repo and new Vercel project.** Nothing was committed or pushed
-   (the user asked for that to wait). `git init` is also still to do. Deploy as
-   two services like the tracker (`vercel.json` is ready). Set `DATABASE_URL`,
-   `JWT_SECRET`, `CLIENT_ORIGIN` (the tracker had a "Cross-origin request
-   refused" problem when this was missing) and the mail keys in Vercel.
-4. Optional: a copy of the tracker's `NEW-CLIENT-SETUP.md` ideas if this ever needs
-   its own database; today it deliberately does not.
+**Delay is now counted in days, planned dates never move.**
+- Old behaviour: delaying a step shifted that step's date and every later date.
+- New behaviour in `delayNode`: `delayedDays += input.days` (negative allowed, meaning ahead), set `delayReason`, notify the affected teams. No date changes.
+- `delayTotals(nodes)`: for each step, own `delayedDays` + the MAX of its parents' totals (not the sum), with a cycle guard.
+- `projectDelay(nodes)`: the max total over steps that nothing follows.
+- `GET /workflow` returns every node with `delayTotal`, plus `projectDeadline` (the planned end, unchanged) and `projectDelay`.
+- `tellTeams` mails "now N days behind/ahead (planned <date>)".
+- Marking a step done late: if the lateness is more than its current total, `delayedDays` grows by the difference. No date shifting.
+- `remindDueSteps` treats a step as due on `deadline + max(0, total)`.
+- Admin deadline edits still use `moveEnd` / `planShift` / `shiftDeadlines`; those are unchanged.
+- Exports added: `delayTotals`, `projectDelay`, `mergeSchema`, `mergeNodes`, `unmergeSchema`, `unmergeNodes`, `unjoinSchema`, `attachSchema`, `attachNode`.
+
+**Tests.** 14 pass here. New or rewritten: free-text teams, three-way join, `above`, unjoin, attach, merge/unmerge, merging steps that already have followers, and the delay tests (dates stay put, `delayTotal` cascades, worst route wins, ahead-of-schedule removes days).
+
+## 3. Client flowchart (`components/workflow.jsx`)
+
+Rewritten as a static, no-animation chart.
+
+**Layout.**
+- Columns are the distinct deadlines in increasing date order, wherever a step was added.
+- Each step has two small outlined plus buttons: one on the right (new deadline, a new column) and one above (same deadline). They are always available, also after the chart is finished.
+- Steps on the same deadline show a merge button between neighbours. Merged steps are one line with a junction box on it; the junction has a + (new block after all of them) and a red unlink button (unmerge).
+- Merge and unmerge use clearly different icons.
+- Lines from steps with nothing after them run to the deadline end node. After unmerge they scatter back into separate lines.
+- Lines are routed around steps in the columns in between (free-lane search). Vertical order inside a column follows the mean y of the parents, then `position`, with merged steps packed together.
+- Old joins across different deadlines get "detach" buttons that call unjoin.
+
+**Zoom and pan.** CSS transform with pointer events: pinch, drag, wheel, +/- buttons. 100% means the whole chart fits the view. A Reset button returns to it.
+
+**Optimistic updates.** A `shown` state holds a guessed result so merge, unmerge, detach and add feel immediate; the server answer replaces it.
+
+**Delay display.**
+- `withDelay(nodes)` repeats the server's `delayTotals` on the client so optimistic changes also show correctly; `overrun(nodes)` repeats `projectDelay`.
+- Step card: bold red `+Nd` and a red "!" when `delayTotal > 0`, blue `-Nd` when ahead. Overdue and "due in" labels use deadline + delay.
+- Step dialog: red box "Running N days behind · expected <date>", the reason, and how many days came from this step versus earlier ones.
+- End node: planned end plus the delay, in red, with "+Nd · planned <date>".
+- Delay panel: before saving, shows how far behind this step and everything after it will be, and the new project end next to the planned one. Toast says "Delay added" or "Days recovered".
+
+## 4. Date picker (`components/ui/date-picker.jsx`)
+
+The calendar used to open on today's month even when the choosable dates were elsewhere. Now it opens on the selected date, else on `min` (the day after the previous step's deadline), else today. Both the initial `view` and `onOpenChange` use `parse(value)?.date ?? minDate ?? today`.
+
+## 5. Things to remember
+
+- Hydrone Workflow only shows the flowchart; the Tracker keeps everything else. Messages that point to the Tracker must keep saying "Tracker".
+- Login, project chooser, top bar and the "Hydrone Workflow" name are Workflow-only. Do not port those.
+- This Next.js has breaking changes (`client/AGENTS.md`): read `node_modules/next/dist/docs/` before touching Next-specific code.
+- ESLint here does not catch undefined identifiers (a missing icon import caused a runtime error). Check imports by hand or by a build and a click-through.
+- Run after porting: prettier, eslint, `npm test`, `next build`.

@@ -161,27 +161,177 @@ describe('workflow', () => {
       days: 6,
       reason: 'Parts arrived late',
     }).expect(200);
+    // Planned dates do not move. The step falls behind by the days, and so does what follows.
     expect(res.body.nodes.map((n) => [n.deadline, n.delayedDays])).toEqual([
-      ['2099-12-26', 6],
+      ['2099-12-20', 6],
       ['2099-12-20', 0],
-      ['2100-01-03', 0],
+      ['2099-12-28', 0],
     ]);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ to: member.email }));
     send.mockRestore();
-    // Planned for 31 Dec; six days late means the project ends 6 Jan.
-    const end = async () =>
-      (await lead.agent.get(`${url}/workflow`).expect(200)).body.projectDeadline;
-    expect(await end()).toBe('2100-01-06');
-    // A delay on a route that is not the longest does not move the end, only its own steps.
+    const view = async () => (await lead.agent.get(`${url}/workflow`).expect(200)).body;
+    const planned = (await view()).projectDeadline;
+    let got = await view();
+    expect(got.nodes.map((n) => n.delayTotal)).toEqual([6, 0, 6]);
+    expect(got.projectDelay).toBe(6);
+    // A delay on a shorter route does not add to the project, only to its own steps.
     await delay(lead, url, side._id, { days: 1 }).expect(200);
-    expect(await end()).toBe('2100-01-06');
-    expect((await list(lead, url))[1].deadline).toBe('2099-12-21');
-    // Ahead of schedule takes days off, but never past the step before it.
+    got = await view();
+    expect(got.projectDelay).toBe(6);
+    expect(got.projectDeadline).toBe(planned);
+    expect(got.nodes[1].delayTotal).toBe(1);
+    // Ahead of schedule takes days off again.
     await delay(lead, url, b._id, { days: -3 }).expect(200);
-    await delay(lead, url, b._id, { days: -30 }).expect(400);
+    expect((await view()).projectDelay).toBe(3);
     await edit(lead, url, a._id, { status: 'done' }).expect(200);
     await edit(lead, url, b._id, { status: 'done' }).expect(200);
     await delay(lead, url, b._id, { days: 1 }).expect(409);
+  });
+
+  it('adds a step directly above another one, with the same deadline', async () => {
+    const { lead, url } = await setup();
+    const a = (await post(lead, url, node({ deadline: '2099-03-01' }))).body.node;
+    const b = (await post(lead, url, node({ mode: 'same', from: a._id, title: 'B' })))
+      .body.node;
+    const top = (
+      await post(
+        lead,
+        url,
+        node({ mode: 'same', from: b._id, above: true, title: 'Top' }),
+      )
+    ).body.node;
+    expect(top.deadline).toBe(a.deadline);
+    expect((await list(lead, url)).map((n) => n.title)).toEqual([a.title, 'Top', 'B']);
+  });
+
+  it('unjoins one route from a step that follows several', async () => {
+    const { lead, url } = await setup();
+    const a = (await post(lead, url, node({ deadline: '2099-03-01' }))).body.node;
+    const b = (await post(lead, url, node({ mode: 'same', from: a._id, title: 'B' })))
+      .body.node;
+    const m = (
+      await post(
+        lead,
+        url,
+        node({ from: a._id, joinWith: b._id, deadline: '2099-04-01' }),
+      )
+    ).body.node;
+    await lead.agent
+      .post(`${url}/workflow/nodes/${m._id}/unjoin`)
+      .send({ parent: b._id })
+      .expect(200);
+    const after = (await list(lead, url)).find((n) => n._id === m._id);
+    expect(after.parentId).toBe(a._id);
+    expect(after.joinParentIds).toEqual([]);
+    await lead.agent
+      .post(`${url}/workflow/nodes/${m._id}/unjoin`)
+      .send({ parent: a._id })
+      .expect(400);
+  });
+
+  it('adds another route to an existing merge, and refuses loops and late steps', async () => {
+    const { lead, url } = await setup();
+    const a = (await post(lead, url, node({ deadline: '2099-03-01' }))).body.node;
+    const b = (await post(lead, url, node({ mode: 'same', from: a._id, title: 'B' })))
+      .body.node;
+    const c = (await post(lead, url, node({ mode: 'same', from: a._id, title: 'C' })))
+      .body.node;
+    const m = (
+      await post(
+        lead,
+        url,
+        node({ from: a._id, joinWith: b._id, deadline: '2099-04-01' }),
+      )
+    ).body.node;
+    const attach = (id, parent) =>
+      lead.agent.post(`${url}/workflow/nodes/${id}/attach`).send({ parent });
+    await attach(m._id, c._id).expect(200);
+    const merged = (await list(lead, url)).find((n) => n._id === m._id);
+    expect([merged.parentId, ...merged.joinParentIds].sort()).toEqual(
+      [a._id, b._id, c._id].sort(),
+    );
+    await attach(m._id, c._id).expect(400);
+    await attach(a._id, m._id).expect(400);
+  });
+
+  it('merges same-deadline steps into one line, and a step after it follows them all', async () => {
+    const { lead, url } = await setup();
+    const a = (await post(lead, url, node({ deadline: '2099-03-01' }))).body.node;
+    const b = (await post(lead, url, node({ mode: 'same', from: a._id, title: 'B' })))
+      .body.node;
+    const c = (await post(lead, url, node({ mode: 'same', from: a._id, title: 'C' })))
+      .body.node;
+    const merge = (ids) => lead.agent.post(`${url}/workflow/merge`).send({ ids });
+    await merge([a._id]).expect(400);
+    const first = (await merge([a._id, b._id]).expect(200)).body.nodes;
+    const key = first.find((n) => n._id === a._id).mergeGroup;
+    expect(key).toBeTruthy();
+    // Adding a third joins the same merge.
+    const second = (await merge([b._id, c._id]).expect(200)).body.nodes;
+    expect(new Set(second.map((n) => n.mergeGroup))).toEqual(new Set([key]));
+    // A step added after any of them follows all three.
+    const next = (
+      await post(lead, url, node({ from: b._id, deadline: '2099-04-01', title: 'Next' }))
+    ).body.node;
+    expect([next.parentId, ...next.joinParentIds].sort()).toEqual(
+      [a._id, b._id, c._id].sort(),
+    );
+    // Unmerging frees every step.
+    await lead.agent.post(`${url}/workflow/unmerge`).send({ id: c._id }).expect(200);
+    expect(
+      (await list(lead, url)).every((n) => !n.mergeGroup || n.mergeGroup === 'split'),
+    ).toBe(true);
+    // Steps with different deadlines cannot be merged.
+    await merge([a._id, next._id]).expect(400);
+  });
+
+  it('merging steps that already have followers makes every follower follow all of them', async () => {
+    const { lead, url } = await setup();
+    const a = (await post(lead, url, node({ deadline: '2099-03-01' }))).body.node;
+    const b = (await post(lead, url, node({ mode: 'same', from: a._id, title: 'B' })))
+      .body.node;
+    const z = (
+      await post(lead, url, node({ from: a._id, deadline: '2099-03-10', title: 'Z' }))
+    ).body.node;
+    await lead.agent
+      .post(`${url}/workflow/merge`)
+      .send({ ids: [a._id, b._id] })
+      .expect(200);
+    const after = (await list(lead, url)).find((n) => n._id === z._id);
+    expect([after.parentId, ...after.joinParentIds].sort()).toEqual(
+      [a._id, b._id].sort(),
+    );
+  });
+
+  it('joins three routes into one step, even when they are in different stages', async () => {
+    const { lead, url } = await setup();
+    const a = (await post(lead, url, node({ deadline: '2099-03-01' }))).body.node;
+    const b = (
+      await post(lead, url, node({ mode: 'same', from: a._id, team: 'Avionics' }))
+    ).body.node;
+    const c = (
+      await post(lead, url, node({ from: b._id, team: 'python', deadline: '2099-03-10' }))
+    ).body.node;
+    const joined = (
+      await post(
+        lead,
+        url,
+        node({
+          from: a._id,
+          joinWith: [b._id, c._id],
+          team: 'integration',
+          deadline: '2099-04-01',
+        }),
+      ).expect(201)
+    ).body.node;
+    expect(joined.joinParentIds).toEqual([b._id, c._id]);
+    expect(joined.stage).toBe(2);
+    expect(b.team).toBe('Avionics');
+    await post(
+      lead,
+      url,
+      node({ from: a._id, joinWith: [b._id, b._id], deadline: '2099-05-01' }),
+    ).expect(400);
   });
 
   it('joins two routes into one step that follows both, and keeps its dates sensible', async () => {
@@ -221,12 +371,16 @@ describe('workflow', () => {
     expect(joined.joinParentIds).toEqual([b._id]);
     expect(joined.stage).toBe(1);
     const dates = async () => (await list(lead, url)).map((n) => n.deadline);
-    // Delaying one of the two routes pushes the joined step; the other route stays put.
+    const behind = async () =>
+      (await lead.agent.get(`${url}/workflow`).expect(200)).body.nodes.map(
+        (n) => n.delayTotal,
+      );
+    // Delaying a route holds up the joined step by those days; planned dates stay put.
     await delay(lead, url, b._id, { days: 10 }).expect(200);
-    expect(await dates()).toEqual(['2099-03-01', '2099-03-11', '2099-04-11']);
-    // It keeps its gap after the route that moved, so it moves with it too.
     await delay(lead, url, a._id, { days: 2 }).expect(200);
-    expect(await dates()).toEqual(['2099-03-03', '2099-03-11', '2099-04-13']);
+    expect(await dates()).toEqual(['2099-03-01', '2099-03-01', '2099-04-01']);
+    // It is behind by the worse of the two routes, not their sum.
+    expect(await behind()).toEqual([2, 10, 10]);
     // Deleting one route's step leaves the joined step following the other.
     await lead.agent.delete(`${url}/workflow/nodes/${a._id}`).expect(204);
     const left = await list(lead, url);
@@ -272,14 +426,16 @@ describe('workflow', () => {
       '2099-03-10',
       '2099-04-10',
     ]);
-    // The other finishes late: the joined step keeps its gap after that real finish.
+    // The other finishes four days late: those days carry on to the joined step.
     clock.set(new Date('2099-03-14T09:00:00Z'));
     await edit(lead, url, a._id, { status: 'done' }).expect(200);
     expect((await list(lead, url)).map((n) => [n.deadline, n.delayedDays])).toEqual([
-      ['2099-03-14', 4],
+      ['2099-03-10', 4],
       ['2099-03-10', 0],
-      ['2099-04-14', 0],
+      ['2099-04-10', 0],
     ]);
+    const after = (await lead.agent.get(`${url}/workflow`).expect(200)).body;
+    expect(after.nodes.map((n) => n.delayTotal)).toEqual([4, 0, 4]);
     await edit(lead, url, m._id, { status: 'in_progress' }).expect(200);
   });
 

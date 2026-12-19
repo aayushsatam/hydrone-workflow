@@ -482,6 +482,8 @@ const workflowNodes = pgTable(
     joinParentIds: jsonb('join_parent_ids')
       .notNull()
       .default(sql`'[]'::jsonb`),
+    // Steps of one deadline that are merged into a single line share this key.
+    mergeGroup: text('merge_group'),
     stage: integer('stage').notNull(), // steps before it on its route: 0, 1, 2 ...
     position: integer('position').notNull().default(0), // order inside a stage
     team: text('team').notNull(), // a key from services/teams.js

@@ -14,7 +14,17 @@ export const TEAMS = [
   ['integration', 'Integration'],
 ];
 
-export const teamName = (key) => TEAMS.find(([value]) => value === key)?.[1] ?? '';
+// Teams are typed by hand on each step, so an unknown key is shown as it was typed.
+export const teamName = (key) => TEAMS.find(([value]) => value === key)?.[1] ?? key ?? '';
+
+// A typed name that matches a preset ("AIML", "hydrogen cell") is stored as that preset's key.
+export const teamKey = (typed) => {
+  const text = (typed ?? '').trim().toLowerCase();
+  return (
+    TEAMS.find(([k, label]) => k === text || label.toLowerCase() === text)?.[0] ??
+    (typed ?? '').trim()
+  );
+};
 
 /** "AIML · Engineer", or '' for someone with neither. */
 export const teamLine = (person) =>

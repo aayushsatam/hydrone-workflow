@@ -64,6 +64,13 @@
       "when": 1797600623210,
       "tag": "0008_workflow_join",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797700000000,
+      "tag": "0009_workflow_merge_group",
+      "breakpoints": true
     }
   ]
 }

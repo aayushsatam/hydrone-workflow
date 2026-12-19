@@ -1,10 +1,10 @@
 // A project's workflow: stages that run left to right, each holding one or more
 // steps (one team, one job, one deadline). Steps in a stage run side by side.
+const { randomUUID } = require('node:crypto');
 const { z } = require('zod');
 const { and, asc, eq } = require('drizzle-orm');
 const { db, t, first, withIds, withId } = require('../db');
 const { HttpError } = require('./http');
-const { TEAMS } = require('./teams');
 const { localDate, daysBetween, DAY_MS } = require('./dates');
 const clock = require('./clock');
 const { notify } = require('./notify');
@@ -13,7 +13,8 @@ const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date like 2026-12-31'
 const taskText = z.string().trim().min(1).max(200);
 
 const baseFields = {
-  team: z.enum(TEAMS, 'Choose a team'),
+  // Typed in by hand for every step. Any name is allowed.
+  team: z.string().trim().min(1, 'Enter a team').max(40),
   title: z.string().trim().min(1, 'Say what has to be done').max(160),
   details: z.string().trim().max(2000).default(''),
   tasks: z.array(taskText).max(20).default([]),
@@ -25,8 +26,13 @@ const createSchema = z.strictObject({
   // "same": beside the step `from`, sharing its deadline. "new": the step after it.
   mode: z.enum(['same', 'new']),
   from: z.string().min(1).optional(),
+  // "same" only: put the new step directly above `from` instead of at the bottom.
+  above: z.boolean().optional(),
   // "new" only: a second step whose route joins this one, so one step follows both.
-  joinWith: z.string().min(1).optional(),
+  // One step id, or several: any number of routes can end in one shared step.
+  joinWith: z
+    .union([z.string().min(1), z.array(z.string().min(1)).min(1).max(12)])
+    .optional(),
   deadline: day.optional(),
 });
 
@@ -104,6 +110,36 @@ function assertDeadline(deadline, { after } = {}) {
 
 const parentsOf = (n) => [n.parentId, ...(n.joinParentIds ?? [])].filter(Boolean);
 const sameParents = (a, b) => parentsOf(a).join() === parentsOf(b).join();
+
+/**
+ * Days each step is behind: its own delay plus the worst delay on the routes leading into
+ * it. Planned dates do not move; the delay adds up along the flow and ends at the deadline.
+ */
+function delayTotals(nodes) {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const memo = new Map();
+  const visit = (n, path = new Set()) => {
+    if (memo.has(n.id)) return memo.get(n.id);
+    if (path.has(n.id)) return 0;
+    path.add(n.id);
+    const ahead = parentsOf(n)
+      .map((id) => byId.get(id))
+      .filter(Boolean)
+      .map((p) => visit(p, path));
+    const total = (n.delayedDays ?? 0) + (ahead.length ? Math.max(...ahead) : 0);
+    memo.set(n.id, total);
+    return total;
+  };
+  for (const n of nodes) visit(n);
+  return memo;
+}
+
+/** Days the whole project is behind: the worst delay at the end of any route. */
+function projectDelay(nodes) {
+  const totals = delayTotals(nodes);
+  const ends = nodes.filter((n) => !nodes.some((c) => parentsOf(c).includes(n.id)));
+  return ends.length ? Math.max(...ends.map((n) => totals.get(n.id) ?? 0)) : 0;
+}
 
 /** `id` and every step that follows it, on any route. */
 function subtreeOf(nodes, id) {
@@ -208,33 +244,9 @@ async function moveEnd(tx, project, nodes, plan = new Map()) {
   return end;
 }
 
-/**
- * A step finished on `finished`, after its planned date: what follows it keeps its gap after
- * the real finish. A step with two or more routes into it waits for the latest of them.
- */
-function planLate(nodes, root, finished) {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const moved = subtreeOf(nodes, root.id);
-  const next = new Map([[root.id, finished]]);
-  const order = nodes
-    .filter((n) => moved.has(n.id) && n.id !== root.id)
-    .sort((a, b) => a.stage - b.stage);
-  for (const n of order) {
-    let best = n.deadline;
-    for (const pid of parentsOf(n)) {
-      const p = byId.get(pid);
-      if (!p) continue;
-      const base = next.get(pid) ?? p.deadline;
-      const date = addDays(base, daysBetween(p.deadline, n.deadline));
-      if (date > best) best = date;
-    }
-    next.set(n.id, best);
-  }
-  return next;
-}
-
 /** Tells the teams whose steps moved. */
 async function tellTeams(project, node, nodes, moved, days, reason, label) {
+  const totals = delayTotals(nodes);
   const affected = nodes.filter((n) => moved.has(n.id) && n.status !== 'done');
   const teams = new Set(affected.map((n) => n.team));
   const people = await db
@@ -251,7 +263,7 @@ async function tellTeams(project, node, nodes, moved, days, reason, label) {
       person.userId,
       `Workflow ${days > 0 ? label : 'moved up'}: ${node.title}`,
       `"${node.title}" in "${project.title}" ${days > 0 ? 'slipped' : 'is ahead'} by ${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'}` +
-        `${reason ? ` (${reason})` : ''}. Your step "${mine.title}" is now due ${mine.deadline}.`,
+        `${reason ? ` (${reason})` : ''}. Your step "${mine.title}" (planned ${mine.deadline}) is now ${Math.abs(totals.get(mine.id) ?? 0)} day${Math.abs(totals.get(mine.id) ?? 0) === 1 ? '' : 's'} ${(totals.get(mine.id) ?? 0) > 0 ? 'behind' : 'ahead'}.`,
       { onceKey: `wfdelay:${node.id}:${stamp}` },
     );
   }
@@ -281,24 +293,48 @@ async function addNode(project, user, input) {
       stage = from.stage;
       deadline = from.deadline;
     } else {
-      const other = input.joinWith ? nodes.find((n) => n.id === input.joinWith) : null;
-      if (input.joinWith && (!other || other.id === from.id)) {
+      // A step added after a merged step follows every step of that merge.
+      const mates = from.mergeGroup
+        ? nodes.filter(
+            (n) =>
+              n.mergeGroup === from.mergeGroup &&
+              n.id !== from.id &&
+              n.deadline === from.deadline,
+          )
+        : [];
+      const given = [].concat(input.joinWith ?? []);
+      const ids = [...new Set([...mates.map((n) => n.id), ...given])];
+      const others = ids.map((id) => nodes.find((n) => n.id === id));
+      if (
+        others.some((n) => !n || n.id === from.id) ||
+        new Set(given).size !== given.length
+      ) {
         throw new HttpError(400, 'Choose two different steps to join.');
       }
       parentId = from.id;
-      joinParentIds = other ? [other.id] : [];
-      stage = Math.max(from.stage, other?.stage ?? 0) + 1;
+      joinParentIds = others.map((n) => n.id);
+      stage = Math.max(from.stage, ...others.map((n) => n.stage)) + 1;
       deadline = input.deadline;
       if (!deadline) throw new HttpError(400, 'Choose a deadline');
       assertDeadline(deadline, {
-        after: [from.deadline, other?.deadline ?? ''].sort().pop(),
+        after: [from.deadline, ...others.map((n) => n.deadline)].sort().pop(),
       });
     }
   }
-  const position = nodes.filter((n) =>
-    sameParents(n, { parentId, joinParentIds }),
-  ).length;
+  const siblings = nodes.filter((n) => sameParents(n, { parentId, joinParentIds }));
+  const fromNode = nodes.find((n) => n.id === input.from);
+  const above = input.mode === 'same' && input.above && fromNode;
+  const position = above ? fromNode.position : siblings.length;
   const [row] = await db.transaction(async (tx) => {
+    // Making room above a step: it and the ones below it move down one place.
+    if (above) {
+      for (const sib of siblings.filter((n) => n.position >= fromNode.position)) {
+        await tx
+          .update(t.workflowNodes)
+          .set({ position: sib.position + 1 })
+          .where(eq(t.workflowNodes.id, sib.id));
+      }
+    }
     const inserted = await tx
       .insert(t.workflowNodes)
       .values({
@@ -384,24 +420,22 @@ async function updateNode(project, nodeId, input, actor = { admin: true }) {
       );
     }
   }
-  // Finishing after its date holds up what follows, by the real finish.
+  // Finishing after its date adds the days it was late to the delay, which carries on to
+  // the steps after it. Planned dates stay as they are.
   let late = null;
   if (input.status === 'done' && node.status !== 'done') {
     const today = localDate(clock.now(), project.timezone);
     if (today > node.deadline) {
-      late = {
-        days: daysBetween(node.deadline, today),
-        plan: planLate(nodes, node, today),
-      };
-      changes.delayedDays = node.delayedDays + late.days;
-      changes.delayReason = node.delayReason || 'Finished late';
+      const lateBy = daysBetween(node.deadline, today);
+      const already = delayTotals(nodes).get(node.id) ?? 0;
+      if (lateBy > already) {
+        late = { days: lateBy - already };
+        changes.delayedDays = node.delayedDays + late.days;
+        changes.delayReason = node.delayReason || 'Finished late';
+      }
     }
   }
   await db.transaction(async (tx) => {
-    if (late) {
-      await moveEnd(tx, project, nodes, late.plan);
-      await shiftDeadlines(tx, late.plan);
-    }
     // A new date moves this step and everything after it on its route by the same days.
     if (input.deadline && input.deadline !== node.deadline) {
       const after = parentsOf(node)
@@ -415,8 +449,10 @@ async function updateNode(project, nodeId, input, actor = { admin: true }) {
     }
     await tx.update(t.workflowNodes).set(changes).where(eq(t.workflowNodes.id, nodeId));
   });
+  if (input.deadline) await tidyGroups(db, project.id);
   if (late) {
-    const moved = new Set([...late.plan.keys()].filter((id) => id !== node.id));
+    const moved = subtreeOf(nodes, node.id);
+    moved.delete(node.id);
     await tellTeams(
       project,
       node,
@@ -432,39 +468,201 @@ async function updateNode(project, nodeId, input, actor = { admin: true }) {
   );
 }
 
-/** Reports a delay: this step and the ones after it move, and the affected teams hear. */
+/**
+ * Reports a delay in days. Planned dates stay; this step falls behind, and so does everything
+ * after it, by the same days. The affected teams hear.
+ */
 async function delayNode(project, nodeId, input) {
   assertEditable(project);
   const before = await listNodes(project.id);
   const node = before.find((n) => n.id === nodeId);
   if (!node) throw new HttpError(404, 'Step not found');
   if (node.status === 'done') throw new HttpError(409, 'This step is already done.');
-  const ahead = parentsOf(node)
-    .map((id) => before.find((n) => n.id === id)?.deadline ?? '')
-    .sort()
-    .pop();
-  if (input.days < 0 && ahead && addDays(node.deadline, input.days) <= ahead) {
-    throw new HttpError(
-      400,
-      `That would finish this step on or before the one ahead of it (${ahead}).`,
-    );
-  }
-  const plan = planShift(before, node.id, input.days);
-  const moved = new Set(plan.keys());
-  await db.transaction(async (tx) => {
-    await moveEnd(tx, project, before, plan);
-    await shiftDeadlines(tx, plan);
-    await tx
-      .update(t.workflowNodes)
-      .set({
-        delayedDays: node.delayedDays + input.days,
-        delayReason: input.reason,
-      })
-      .where(eq(t.workflowNodes.id, nodeId));
-  });
+  await db
+    .update(t.workflowNodes)
+    .set({
+      delayedDays: node.delayedDays + input.days,
+      delayReason: input.reason || node.delayReason,
+      updatedAt: new Date(),
+    })
+    .where(eq(t.workflowNodes.id, nodeId));
   const nodes = await listNodes(project.id);
+  const moved = subtreeOf(nodes, nodeId);
   await tellTeams(project, node, nodes, moved, input.days, input.reason, 'delayed');
   return nodes;
+}
+
+/** A merge needs two or more steps with one deadline; anything else is dissolved. */
+async function tidyGroups(runner, projectId) {
+  const rows = withIds(
+    await runner
+      .select()
+      .from(t.workflowNodes)
+      .where(eq(t.workflowNodes.projectId, projectId)),
+  );
+  const groups = new Map();
+  for (const n of rows.filter((r) => r.mergeGroup && r.mergeGroup !== SPLIT)) {
+    groups.set(n.mergeGroup, [...(groups.get(n.mergeGroup) ?? []), n]);
+  }
+  for (const members of groups.values()) {
+    const same = members.every((m) => m.deadline === members[0].deadline);
+    if (members.length >= 2 && same) continue;
+    for (const m of members) {
+      await runner
+        .update(t.workflowNodes)
+        .set({ mergeGroup: null })
+        .where(eq(t.workflowNodes.id, m.id));
+    }
+  }
+}
+
+const mergeSchema = z.strictObject({ ids: z.array(z.string().min(1)).min(2).max(24) });
+// `ids` is for steps that were joined the old way (no merge key): they are marked as split.
+const unmergeSchema = z.strictObject({
+  id: z.string().min(1),
+  ids: z.array(z.string().min(1)).max(24).optional(),
+});
+const SPLIT = 'split';
+
+/** Merges steps of one deadline into a single line (or adds steps to an existing merge). */
+async function mergeNodes(project, input) {
+  assertEditable(project);
+  const nodes = await listNodes(project.id);
+  const picked = [...new Set(input.ids)].map((id) => nodes.find((n) => n.id === id));
+  if (picked.length < 2 || picked.some((n) => !n)) {
+    throw new HttpError(400, 'Choose two or more steps to merge.');
+  }
+  if (picked.some((n) => n.deadline !== picked[0].deadline)) {
+    throw new HttpError(400, 'Only steps with the same deadline can be merged.');
+  }
+  const keys = new Set(picked.map((n) => n.mergeGroup).filter((k) => k && k !== SPLIT));
+  const key = [...keys][0] ?? randomUUID();
+  await db.transaction(async (tx) => {
+    const members = nodes.filter((x) => picked.includes(x) || keys.has(x.mergeGroup));
+    for (const n of members) {
+      await tx
+        .update(t.workflowNodes)
+        .set({ mergeGroup: key })
+        .where(eq(t.workflowNodes.id, n.id));
+    }
+    // The merged line carries on into every step that followed any of them, so each of
+    // those steps now follows all the merged steps.
+    const ids = members.map((m) => m.id);
+    for (const child of nodes.filter((c) =>
+      parentsOf(c).some((id) => ids.includes(id)),
+    )) {
+      const parents = [...new Set([...parentsOf(child), ...ids])];
+      if (parents.length === parentsOf(child).length) continue;
+      await tx
+        .update(t.workflowNodes)
+        .set({ parentId: parents[0], joinParentIds: parents.slice(1) })
+        .where(eq(t.workflowNodes.id, child.id));
+    }
+    await renumber(tx, project.id);
+  });
+  return listNodes(project.id);
+}
+
+/** Breaks a merge: its steps get their own lines again. */
+async function unmergeNodes(project, input) {
+  assertEditable(project);
+  const nodes = await listNodes(project.id);
+  const node = nodes.find((n) => n.id === input.id);
+  if (!node) throw new HttpError(404, 'Step not found');
+  if (!node.mergeGroup || node.mergeGroup === SPLIT) {
+    // Joined the old way: keep the links, but draw the steps as separate lines.
+    const ids = (input.ids ?? [input.id]).filter((id) => nodes.some((n) => n.id === id));
+    for (const id of ids) {
+      await db
+        .update(t.workflowNodes)
+        .set({ mergeGroup: SPLIT })
+        .where(eq(t.workflowNodes.id, id));
+    }
+  } else {
+    // Marked as split, so steps that still lead into one shared step are not drawn merged.
+    await db
+      .update(t.workflowNodes)
+      .set({ mergeGroup: SPLIT })
+      .where(
+        and(
+          eq(t.workflowNodes.projectId, project.id),
+          eq(t.workflowNodes.mergeGroup, node.mergeGroup),
+        ),
+      );
+  }
+  return listNodes(project.id);
+}
+
+const unjoinSchema = z.strictObject({ parent: z.string().min(1) });
+
+/** Splits one route off a step that follows several: that route carries on by itself. */
+async function unjoinNode(project, nodeId, input) {
+  assertEditable(project);
+  const nodes = await listNodes(project.id);
+  const node = nodes.find((n) => n.id === nodeId);
+  if (!node) throw new HttpError(404, 'Step not found');
+  const parents = parentsOf(node);
+  if (parents.length < 2 || !parents.includes(input.parent)) {
+    throw new HttpError(400, 'That route is not joined into this step.');
+  }
+  const keep = parents.filter((id) => id !== input.parent);
+  const position = nodes.filter((n) =>
+    sameParents(n, { parentId: keep[0], joinParentIds: keep.slice(1) }),
+  ).length;
+  await db.transaction(async (tx) => {
+    await tx
+      .update(t.workflowNodes)
+      .set({ parentId: keep[0], joinParentIds: keep.slice(1), position })
+      .where(eq(t.workflowNodes.id, nodeId));
+    await renumber(tx, project.id);
+  });
+  return listNodes(project.id);
+}
+
+const attachSchema = z.strictObject({ parent: z.string().min(1) });
+
+/** Adds one more route to a step that follows several (or turns a step into a merge). */
+async function attachNode(project, nodeId, input) {
+  assertEditable(project);
+  const nodes = await listNodes(project.id);
+  const node = nodes.find((n) => n.id === nodeId);
+  const parent = nodes.find((n) => n.id === input.parent);
+  if (!node || !parent) throw new HttpError(404, 'Step not found');
+  if (parent.id === node.id || parentsOf(node).includes(parent.id)) {
+    throw new HttpError(400, 'That route already leads into this step.');
+  }
+  // A step cannot follow something that comes after it.
+  const after = new Set([node.id]);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const n of nodes) {
+      if (!after.has(n.id) && parentsOf(n).some((id) => after.has(id))) {
+        after.add(n.id);
+        grew = true;
+      }
+    }
+  }
+  if (after.has(parent.id)) {
+    throw new HttpError(
+      400,
+      'That step comes after this one, so it cannot lead into it.',
+    );
+  }
+  if (parent.deadline >= node.deadline) {
+    throw new HttpError(
+      400,
+      `That step finishes on ${parent.deadline}, so it cannot lead into one that finishes on ${node.deadline}.`,
+    );
+  }
+  const parents = [...parentsOf(node), parent.id];
+  await db.transaction(async (tx) => {
+    await tx
+      .update(t.workflowNodes)
+      .set({ parentId: parents[0], joinParentIds: parents.slice(1) })
+      .where(eq(t.workflowNodes.id, nodeId));
+    await renumber(tx, project.id);
+  });
+  return listNodes(project.id);
 }
 
 async function removeNode(project, nodeId) {
@@ -488,6 +686,7 @@ async function removeNode(project, nodeId) {
     }
     await tx.delete(t.workflowNodes).where(eq(t.workflowNodes.id, nodeId));
     await renumber(tx, project.id);
+    await tidyGroups(tx, project.id);
   });
 }
 
@@ -511,8 +710,11 @@ async function remindDueSteps() {
   );
   for (const project of projects) {
     const today = localDate(clock.now(), project.timezone);
-    const due = (await listNodes(project.id)).filter(
-      (n) => n.status !== 'done' && daysBetween(today, n.deadline) <= 2,
+    const all = await listNodes(project.id);
+    const totals = delayTotals(all);
+    const dueOn = (n) => addDays(n.deadline, Math.max(0, totals.get(n.id) ?? 0));
+    const due = all.filter(
+      (n) => n.status !== 'done' && daysBetween(today, dueOn(n)) <= 2,
     );
     if (!due.length) continue;
     const members = await db
@@ -521,12 +723,12 @@ async function remindDueSteps() {
       .innerJoin(t.users, eq(t.users.id, t.projectMembers.userId))
       .where(eq(t.projectMembers.projectId, project.id));
     for (const node of due) {
-      const days = daysBetween(today, node.deadline);
+      const days = daysBetween(today, dueOn(node));
       for (const member of members.filter((m) => m.team === node.team)) {
         sent += await notify(
           member.userId,
           `Workflow: ${node.title}`,
-          `"${node.title}" in "${project.title}" ${WHEN(days)} (${node.deadline}).`,
+          `"${node.title}" in "${project.title}" ${WHEN(days)} (${dueOn(node)}).`,
           { onceKey: `wf:${node.id}:${today}` },
         );
       }
@@ -540,11 +742,21 @@ module.exports = {
   updateSchema,
   delaySchema,
   delayNode,
+  delayTotals,
+  projectDelay,
   listNodes,
   loadProject,
   addNode,
   updateNode,
   isTeamLead,
   removeNode,
+  mergeSchema,
+  mergeNodes,
+  unmergeSchema,
+  unmergeNodes,
+  unjoinSchema,
+  attachSchema,
+  attachNode,
+  unjoinNode,
   remindDueSteps,
 };

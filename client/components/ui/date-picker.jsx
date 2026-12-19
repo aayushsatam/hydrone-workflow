@@ -77,7 +77,9 @@ export function DatePicker({
 }) {
   const [value, setValue] = useState(defaultValue ?? '');
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState(() => parse(defaultValue)?.date ?? new Date());
+  const [view, setView] = useState(
+    () => parse(defaultValue)?.date ?? parse(min)?.date ?? new Date(),
+  );
   const [mode, setMode] = useState('days'); // days | months
   const [dir, setDir] = useState(1);
   const [cursor, setCursor] = useState(null);
@@ -120,7 +122,7 @@ export function DatePicker({
   function onOpenChange(next) {
     setOpen(next);
     if (next) {
-      const start = parsed?.date ?? today;
+      const start = parsed?.date ?? minDate ?? today;
       setView(start);
       setCursor(start);
       setMode('days');
